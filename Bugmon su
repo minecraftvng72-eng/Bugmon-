@@ -1,0 +1,864 @@
+-- Bugmon ESP Menu (Delta X) - chưa test trong game
+local Players = game:GetService("Players")
+local LP = Players.LocalPlayer
+local rgb = Color3.fromRGB
+
+-- Hiếm cao xếp trước
+local TIERS = {
+	{id="secret", name="Bí mật (Secret)", color=rgb(255,0,0),
+		list="Bargaros Altron Neurom Abyssun Regalisk Gangaleon Venogrem Leafina Onryoga Ferneus Soldreos Lansect"},
+	{id="bugmongod", name="Thần Bugmon", color=rgb(255,105,180),
+		list="Shinenguma Mikageppa Tsukuyomea Bordio Bugragia Gandross Elnas Birizard Jikram Mizera Virufreet"},
+	{id="mythic", name="Siêu thần (Mythic)", color=rgb(255,128,0), rainbow=true,
+		list="Merapto Elepto Synthelia Gorizam Azuravia Rokines Shadonia Orufia Aqueria Enouga Hakureiga"},
+	{id="legendary", name="Huyền thoại", color=rgb(255,200,0),
+		list="Patapim Myaxis Lavacca Ganpion Lerulerulerule Azurena Neferio Magmara"},
+	{id="epic", name="Hoành tráng", color=rgb(160,32,240),
+		list="Clepper Crocodilo Tralalero Kodamaguma Venomora Bonbomb Cresemea Cappuccina Debugra Doppag"},
+	{id="rare", name="Hiếm", color=rgb(0,120,255),
+		list="Debat Chulora Taneguma Banani Appozard Goreaf Kitsumea Kopper Nefira Flop Stonpi"},
+	{id="common", name="Thường", color=rgb(0,0,0),
+		list="GrassSlime WaterSlime FireSlime RockSlime ThunderSlime DarkSlime"},
+}
+local ISLANDS = {"Verdantia","Mirelia","Emberfall","Dunara","Voltarium","Ruinfall","Coralia",
+	"Deepcore","Inferra","Celestia","Crownfall","Distora","WindCentral","BugmonBase"}
+
+local function norm(s) return (string.gsub(string.lower(tostring(s)), "[^%a]", "")) end
+
+local MOB, TIER_ID, ISLAND = {}, {}, {}
+for i, t in ipairs(TIERS) do
+	t.on, t.order, t.names = true, i, {}
+	TIER_ID[t.id] = t
+	for n in string.gmatch(t.list, "%S+") do
+		table.insert(t.names, n)
+		MOB[norm(n)] = {name=n, tier=t}
+	end
+end
+for _, n in ipairs(ISLANDS) do ISLAND[norm(n)] = n end
+
+local enabled, running, islandsOn = true, true, true
+local hideUnknown = true -- ẩn quái không xác định được đảo
+local shown = {}   -- [model] = {hl, bb, label, tier}
+local rainbow = {} -- chữ/nút cần đổi màu cầu vồng
+
+local parent = (gethui and gethui()) or game:GetService("CoreGui")
+local old = parent:FindFirstChild("BugmonESP")
+if old then old:Destroy() end
+local gui = Instance.new("ScreenGui")
+gui.Name, gui.ResetOnSpawn = "BugmonESP", false
+gui.Parent = parent
+local marks = Instance.new("Folder", gui)
+local islandMarks = Instance.new("Folder", gui)
+
+local function textLabel(owner, text, color, size)
+	local l = Instance.new("TextLabel", owner)
+	l.BackgroundTransparency = 1
+	l.Font, l.TextSize = Enum.Font.GothamBold, size or 13
+	l.Text, l.TextColor3 = text, color
+	l.TextStrokeTransparency = 0
+	l.TextStrokeColor3 = color == TIER_ID.common.color and Color3.new(1,1,1) or Color3.new(0,0,0)
+	return l
+end
+
+-- NHẬN DẠNG
+local function findName(text)
+	local s = norm(text)
+	if MOB[s] then return MOB[s] end
+	local best, len = nil, 0
+	for key, info in pairs(MOB) do
+		if #key > len and string.find(s, key, 1, true) then best, len = info, #key end
+	end
+	return best
+end
+
+local function identify(model)
+	local info = findName(model.Name)
+	if info then return info.tier, info.name end
+	local tier
+	for _, d in ipairs(model:GetDescendants()) do
+		if d:IsA("TextLabel") then
+			info = findName(d.Text)
+			if info then return info.tier, info.name end
+			tier = tier or TIER_ID[norm(d.Text)]
+		elseif d:IsA("StringValue") then
+			info = findName(d.Value)
+			if info then return info.tier, info.name end
+			tier = tier or TIER_ID[norm(d.Value)]
+		end
+	end
+	for _, v in pairs(model:GetAttributes()) do
+		info = findName(v)
+		if info then return info.tier, info.name end
+		tier = tier or TIER_ID[norm(v)]
+	end
+	return tier, model.Name
+end
+
+local function partOf(obj)
+	if obj:IsA("Model") and obj.PrimaryPart then return obj.PrimaryPart end
+	return obj:FindFirstChildWhichIsA("BasePart", true)
+end
+
+-- LỌC: chỉ giữ quái hoang, bỏ NPC / boss / giáp / pet
+local BLOCK = {"npc","boss","armor","armour","pet","companion","follow","equip",
+	"display","showcase","preview","statue","shop","gacha","craft","leaderboard"}
+local follow = setmetatable({}, {__mode="k"}) -- [model] = {player, chỗ đứng lúc đầu của player}
+local maxDist = math.huge
+
+local function ownedByPlayer(model)
+	local values = {}
+	for k, v in pairs(model:GetAttributes()) do values[k] = v end
+	for _, d in ipairs(model:GetChildren()) do
+		if d:IsA("ValueBase") then values[d.Name] = d.Value end
+	end
+	for k, v in pairs(values) do
+		if string.find(string.lower(k), "owner") then return true end
+		if typeof(v) == "Instance" and v:IsA("Player") then return true end
+	end
+	return false
+end
+
+local function skipReason(model, part)
+	local obj = model
+	while obj and obj ~= workspace do
+		if Players:GetPlayerFromCharacter(obj) then return "giáp/đồ của người chơi" end
+		local n = string.lower(obj.Name)
+		for _, word in ipairs(BLOCK) do
+			if string.find(n, word, 1, true) then return "tên có " .. word end
+		end
+		for _, pl in ipairs(Players:GetPlayers()) do
+			if string.find(n, string.lower(pl.Name), 1, true) then return "của người chơi" end
+		end
+		obj = obj.Parent
+	end
+	if ownedByPlayer(model) then return "có chủ" end
+	for _, d in ipairs(model:GetDescendants()) do
+		if d:IsA("ProximityPrompt") and string.find(string.lower(d.ActionText .. d.Name), "talk") then
+			return "NPC (Talk)"
+		end
+	end
+	local near
+	for _, pl in ipairs(Players:GetPlayers()) do
+		local char = pl.Character
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		if hrp then
+			if part.AssemblyRootPart == hrp.AssemblyRootPart then return "giáp đang mặc" end
+			if (part.Position - hrp.Position).Magnitude < 30 then near = hrp end
+		end
+	end
+	-- Con nào đi theo người chơi qua quãng đường dài là pet
+	local f = follow[model]
+	if f and f.pet then return "pet đi theo" end
+	if not near then
+		follow[model] = nil
+	elseif not f or f.hrp ~= near then
+		follow[model] = {hrp=near, start=near.Position}
+	elseif (near.Position - f.start).Magnitude > 60 then
+		f.pet = true
+		return "pet đi theo"
+	end
+end
+
+local islandPos = {} -- nhớ vị trí các đảo đã từng thấy
+
+-- Đảo của quái: ưu tiên thư mục chứa nó, không có thì lấy đảo gần nhất
+local function islandOf(model, pos)
+	local obj = model.Parent
+	while obj and obj ~= workspace do
+		local name = ISLAND[norm(obj.Name)]
+		if name then return name end
+		obj = obj.Parent
+	end
+	local nearest, d = nil, 2000
+	for name, p in pairs(islandPos) do
+		local x = (p - pos).Magnitude
+		if x < d then nearest, d = name, x end
+	end
+	return nearest
+end
+
+-- Quái hoang có bảng tên kèm thanh máu (vd "870/870"); tượng, boss trưng bày, NPC thì không
+local needHP = false
+local dead = setmetatable({}, {__mode="k"})
+
+local onlyTimer = true
+local timers = {}   -- [model] = số giây còn lại đang thấy trên đầu
+local remembered = {} -- [model] = quái có thời gian đã thấy
+
+local function seconds(t)
+	t = string.gsub(t, "%s", "")
+	local m, sec = string.match(t, "^(%d+)m(%d+)s$")
+	if not m then m, sec = string.match(t, "^(%d+):(%d%d)$") end
+	if m then return tonumber(m) * 60 + tonumber(sec) end
+	return tonumber(string.match(t, "^(%d+)s$"))
+end
+
+local function findPlates()
+	table.clear(timers)
+	local plates = {} -- [model] = các dòng chữ trên bảng tên
+	local roots = {workspace, LP:FindFirstChildOfClass("PlayerGui")}
+	for _, root in ipairs(roots) do
+		for _, g in ipairs(root:GetDescendants()) do
+			if g:IsA("BillboardGui") and g.Enabled then
+				local texts, hasHP, isDead = {}, false, false
+				for _, d in ipairs(g:GetDescendants()) do
+					if d:IsA("TextLabel") then
+						local t = string.gsub(d.Text, "<[^>]->", "")
+						table.insert(texts, t)
+						if string.find(t, "%d[%.,%dKMBT]*%s*/%s*%d") then hasHP = true end
+						-- thanh đếm giờ trên đầu (vd "2s", "48s", "1m 5s") cũng là quái thật
+						local left = seconds(t)
+						if left then
+							hasHP = true
+							local holder = g.Adornee or g.Parent
+							local owner = holder and (holder:IsA("Model") and holder or holder:FindFirstAncestorOfClass("Model"))
+							if owner then timers[owner] = left end
+						end
+						if string.find(t, "^%D*0%s*/%s*%d") then isDead = true end
+					end
+				end
+				local holder = g.Adornee or g.Parent
+				local m = holder and (holder:IsA("Model") and holder or holder:FindFirstAncestorOfClass("Model"))
+				if hasHP and m and m ~= workspace and not Players:GetPlayerFromCharacter(m) then
+					if not plates[m] then plates[m], dead[m] = {}, nil end
+					for _, t in ipairs(texts) do table.insert(plates[m], t) end
+					if isDead then dead[m] = true end
+				end
+			end
+		end
+	end
+	return plates
+end
+
+-- Bảng tên có thể gắn vào model con hoặc model cha của con quái
+local function plateOf(plates, model)
+	if plates[model] then return plates[model] end
+	for other, texts in pairs(plates) do
+		if other:IsDescendantOf(model) and model:FindFirstChildOfClass("Humanoid") then return texts end
+		if model:IsDescendantOf(other) and other:FindFirstChildWhichIsA("BasePart") then return texts end
+	end
+end
+
+-- Quái đã xác nhận có thanh máu thì không cần thấy thanh máu nữa
+local known = setmetatable({}, {__mode="k"}) -- [model] = true
+
+-- Tượng / boss trưng bày: lại gần mà vẫn không có thanh máu
+local NEAR = 150
+local statueSpot, noPlate = {}, setmetatable({}, {__mode="k"})
+local SAVE = "BugmonStatues.txt" -- danh sách tượng đã mờ, giữ cả khi chạy lại script
+
+pcall(function()
+	if isfile(SAVE) then
+		for key in string.gmatch(readfile(SAVE), "[^\n]+") do statueSpot[key] = true end
+	end
+end)
+
+local function saveStatues()
+	pcall(function()
+		local keys = {}
+		for key in pairs(statueSpot) do table.insert(keys, key) end
+		writefile(SAVE, table.concat(keys, "\n"))
+	end)
+end
+
+local function isStatue(model, name, part, hasPlate)
+	local p = part.Position
+	local key = string.format("%s:%d:%d:%d", name, p.X // 20, p.Y // 20, p.Z // 20)
+	if hasPlate or known[model] then
+		noPlate[model] = nil
+		if statueSpot[key] then statueSpot[key] = nil; saveStatues() end
+		return false
+	end
+	local char = LP.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if root and (p - root.Position).Magnitude < NEAR then
+		noPlate[model] = (noPlate[model] or 0) + 1
+		if noPlate[model] >= 2 and not statueSpot[key] then -- chờ 2 lần quét
+			statueSpot[key] = true
+			saveStatues()
+		end
+	end
+	return statueSpot[key] == true
+end
+
+local function timerOf(model)
+	if timers[model] then return timers[model] end
+	for other, left in pairs(timers) do
+		if (other:IsDescendantOf(model) and model:FindFirstChildOfClass("Humanoid"))
+			or (model:IsDescendantOf(other) and other:FindFirstChildWhichIsA("BasePart")) then
+			return left
+		end
+	end
+end
+
+local function scan()
+	local mobs, islands, seen = {}, {}, {}
+	local plates = findPlates()
+	for _, d in ipairs(workspace:GetDescendants()) do
+		local m
+		if d:IsA("Humanoid") or d:IsA("AnimationController") then
+			m = d:FindFirstAncestorOfClass("Model")
+		elseif d:IsA("Model") or d:IsA("Folder") then
+			local key = norm(d.Name)
+			if ISLAND[key] then
+				local part = partOf(d)
+				if part and not islands[ISLAND[key]] then islands[ISLAND[key]] = part end
+			elseif d:IsA("Model") and MOB[key] then
+				m = d
+			end
+		end
+		if m and not seen[m] and not Players:GetPlayerFromCharacter(m) then
+			seen[m] = true
+			local plate = plateOf(plates, m)
+			local tier, name
+			for _, t in ipairs(plate or {}) do
+				local info = MOB[norm(t)]
+				if info then tier, name = info.tier, info.name end
+			end
+			if not tier then tier, name = identify(m) end
+			local part = partOf(m)
+			if tier and part and not dead[m] and (plate or known[m] or not needHP) and not skipReason(m, part)
+				and (not onlyTimer or timerOf(m)) then
+				if plate then known[m] = true end
+				table.insert(mobs, {m=m, tier=tier, name=name, part=part, left=timerOf(m), faded=isStatue(m, name, part, plate ~= nil)})
+			end
+		end
+	end
+	return mobs, islands
+end
+
+-- MENU
+local frame = Instance.new("Frame", gui)
+frame.Size = UDim2.fromOffset(180, 280)
+frame.Position = UDim2.new(0, 10, 0.5, -120)
+frame.BackgroundColor3 = rgb(45,45,55)
+
+local function scroller(owner, y, h)
+	local s = Instance.new("ScrollingFrame", owner)
+	s.Position, s.Size = UDim2.fromOffset(5, y), UDim2.new(1, -10, 0, h)
+	s.BackgroundTransparency, s.BorderSizePixel = 1, 0
+	s.ScrollBarThickness = 4
+	s.CanvasSize = UDim2.new()
+	s.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	local layout = Instance.new("UIListLayout", s)
+	layout.Padding = UDim.new(0, 3)
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+	return s
+end
+
+local gray = rgb(80,80,90)
+local function button(owner, text, color, onClick)
+	local b = Instance.new("TextButton", owner)
+	b.Size = UDim2.new(1, -4, 0, 26)
+	b.Text, b.TextColor3 = text, Color3.new(1,1,1)
+	b.TextStrokeTransparency = 0.3
+	b.BackgroundColor3 = color
+	b.Font, b.TextSize = Enum.Font.GothamBold, 12
+	b.MouseButton1Click:Connect(function() onClick(b) end)
+	return b
+end
+
+local menu = scroller(frame, 5, 270)
+
+local panel = Instance.new("Frame", gui)
+panel.Size = UDim2.fromOffset(230, 280)
+panel.Position = UDim2.new(0, 195, 0.5, -120)
+panel.BackgroundColor3 = rgb(70,70,85)
+panel.Visible = false
+local listFrame = scroller(panel, 5, 270)
+
+local function row(text, color, isRainbow)
+	local l = textLabel(listFrame, text, color, 13)
+	l.Size = UDim2.new(1, -4, 0, 20)
+	l.TextXAlignment = Enum.TextXAlignment.Left
+	if isRainbow then rainbow[l] = "TextColor3" end
+	return l
+end
+
+local mobRows, islandRows, page = {}, {}, nil
+local lastMobs, lastIslands, onIsland = {}, {}, {}
+
+local islandExtra = {}
+
+local anchors = {}
+local ghosts = Instance.new("Folder", gui)
+
+local function fillPanel()
+	for name, l in pairs(mobRows) do
+		local count = 0
+		for _, f in ipairs(lastMobs) do
+			if f.name == name and not f.faded then count += 1 end
+		end
+		l.Text = "   " .. name .. (count > 0 and ("  ● x" .. count) or "")
+	end
+	if page ~= "islands" then return end
+	for _, l in ipairs(islandExtra) do rainbow[l] = nil; l:Destroy() end
+	table.clear(islandExtra)
+	local all = {}
+	for _, f in ipairs(lastMobs) do
+		if not f.faded then table.insert(all, {f=f}) end
+	end
+	table.sort(all, function(a, b) return a.f.tier.order < b.f.tier.order end)
+
+	local order = 0
+	local function place(l)
+		order += 1
+		l.LayoutOrder = order
+	end
+	local function section(title, key)
+		local head = islandRows[title]
+		place(head)
+		local count = 0
+		for _, e in ipairs(all) do
+			if e.f.island == key then
+				count += 1
+				local l = row("   " .. e.f.name, e.f.tier.color, e.f.tier.rainbow)
+				place(l)
+				table.insert(islandExtra, l)
+			end
+		end
+		head.Text = "▼ " .. title .. " (" .. count .. ")" .. ((key and not lastIslands[key] and count == 0) and " chưa tải" or "")
+	end
+	for _, name in ipairs(ISLANDS) do section(name, name) end
+	section("Đảo chưa rõ", nil)
+end
+
+local function openPage(which)
+	if page == which then
+		page, panel.Visible = nil, false
+		return
+	end
+	page, panel.Visible = which, true
+	for _, c in ipairs(listFrame:GetChildren()) do
+		if c:IsA("TextLabel") then rainbow[c] = nil; c:Destroy() end
+	end
+	mobRows, islandRows = {}, {}
+	if which == "mobs" then
+		for _, t in ipairs(TIERS) do
+			row("▼ " .. t.name, t.color, t.rainbow)
+			for _, n in ipairs(t.names) do mobRows[n] = row(n, t.color, t.rainbow) end
+		end
+	else
+		for _, n in ipairs(ISLANDS) do islandRows[n] = row(n, Color3.new(1,1,1)) end
+		islandRows["Đảo chưa rõ"] = row("Đảo chưa rõ", Color3.new(1,1,1))
+		table.clear(islandExtra)
+	end
+	fillPanel()
+end
+
+-- ESP
+local function remove(model)
+	local e = shown[model]
+	if e then
+		rainbow[e.label] = nil
+		e.hl:Destroy(); e.bb:Destroy()
+		shown[model] = nil
+	end
+end
+
+local function billboard(folder, part, height)
+	local bb = Instance.new("BillboardGui", folder)
+	bb.Adornee, bb.AlwaysOnTop = part, true
+	bb.Size = UDim2.fromOffset(260, 36)
+	bb.StudsOffset = Vector3.new(0, height, 0)
+	return bb
+end
+
+local function add(f)
+	local hl = Instance.new("Highlight")
+	hl.Adornee, hl.FillColor, hl.OutlineColor = f.m, f.tier.color, f.tier.color
+	hl.FillTransparency = 0.5
+	hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	hl.Parent = marks
+	local bb = billboard(marks, f.part, 4)
+	local label = textLabel(bb, "", f.tier.color)
+	label.Size = UDim2.fromScale(1, 1)
+	shown[f.m] = {hl=hl, bb=bb, label=label, tier=f.tier}
+end
+
+local function refresh()
+	local mobs, islands = scan()
+	lastMobs, lastIslands, onIsland = mobs, islands, {}
+	local char = LP.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	local function distance(part)
+		return root and (part.Position - root.Position).Magnitude or 0
+	end
+
+	for name, part in pairs(islands) do
+		local holder = part:FindFirstAncestorOfClass("Model")
+		while holder and ISLAND[norm(holder.Name)] ~= name do
+			holder = holder:FindFirstAncestorOfClass("Model")
+		end
+		islandPos[name] = holder and holder:GetBoundingBox().Position or part.Position
+	end
+
+	-- Mỗi quái tính vào đảo gần nhất, đảo lấy màu con hiếm nhất
+	for _, f in ipairs(mobs) do
+		f.dist = distance(f.part)
+		f.island = islandOf(f.m, f.part.Position)
+		local name = f.island
+		if name and not f.faded and (not onIsland[name] or f.tier.order < onIsland[name].tier.order) then
+			onIsland[name] = f
+		end
+	end
+
+	if hideUnknown then
+		for i = #mobs, 1, -1 do
+			if not mobs[i].island then table.remove(mobs, i) end
+		end
+	end
+
+	table.sort(mobs, function(a, b)
+		if a.tier.order ~= b.tier.order then return a.tier.order < b.tier.order end
+		return a.dist < b.dist
+	end)
+	local keep, count = {}, 0
+	for _, f in ipairs(mobs) do
+		if enabled and f.tier.on and f.dist <= maxDist then
+			if not f.faded then count += 1 end
+			keep[f.m] = true
+			local e = shown[f.m]
+			if e and (e.tier ~= f.tier or e.bb.Adornee ~= f.part) then remove(f.m); e = nil end
+			if not e then add(f) end
+			shown[f.m].hl.Enabled = not f.faded and count <= 30 -- Roblox giới hạn số Highlight
+			local label = shown[f.m].label
+			if f.left then label.Text = label.Text .. string.format(" - còn %ds", f.left) end
+			label.TextTransparency = f.faded and 0.85 or 0
+			label.TextStrokeTransparency = f.faded and 0.95 or 0
+			label.Text = string.format("%s [%s]\nở %s - %dm", f.name, f.tier.name, f.island or "đảo chưa rõ", f.dist)
+			rainbow[label] = f.tier.rainbow and "TextColor3" or nil
+		end
+	end
+	for m in pairs(shown) do
+		if not keep[m] then remove(m) end
+	end
+
+	-- Quái có thời gian đã rời tầm tải: giữ vị trí tới khi hết giờ
+	local now, live = os.clock(), {}
+	for _, f in ipairs(mobs) do
+		live[f.m] = true
+		if f.left then
+			remembered[f.m] = {name=f.name, tier=f.tier, pos=f.part.Position, island=f.island, expire=now + f.left}
+		end
+	end
+	for _, c in ipairs(ghosts:GetDescendants()) do rainbow[c] = nil end
+	ghosts:ClearAllChildren()
+	for _, a in ipairs(anchors) do a:Destroy() end
+	table.clear(anchors)
+	for m, g in pairs(remembered) do
+		if not live[m] then
+			local d = root and (g.pos - root.Position).Magnitude or 0
+			if now >= g.expire or d < 200 then -- hết giờ, hoặc tới nơi mà không còn
+				remembered[m] = nil
+			elseif enabled and g.tier.on and d <= maxDist and (g.island or not hideUnknown) then
+				local a = Instance.new("Attachment")
+				a.Position = g.pos
+				a.Parent = workspace.Terrain
+				table.insert(anchors, a)
+				local l = textLabel(billboard(ghosts, a, 4), "", g.tier.color, 12)
+				l.Size = UDim2.fromScale(1, 1)
+				l.Text = string.format("%s [%s]\nở %s - %dm - còn ~%ds", g.name, g.tier.name, g.island or "đảo chưa rõ", d, g.expire - now)
+				if g.tier.rainbow then rainbow[l] = "TextColor3" end
+			end
+		end
+	end
+
+	for _, c in ipairs(islandMarks:GetDescendants()) do rainbow[c] = nil end
+	islandMarks:ClearAllChildren()
+	if islandsOn then
+		for name, part in pairs(islands) do
+			local best = onIsland[name]
+			local bb = billboard(islandMarks, part, 25)
+			local l = textLabel(bb, "", best and best.tier.color or Color3.new(1,1,1), 14)
+			l.Size = UDim2.fromScale(1, 1)
+			l.Text = string.format("[%s]%s\n%dm", name, best and (" " .. best.name) or "", distance(part))
+			if best and best.tier.rainbow then rainbow[l] = "TextColor3" end
+		end
+	end
+	fillPanel()
+end
+
+button(menu, "ESP QUÁI: BẬT", gray, function(b)
+	enabled = not enabled
+	b.Text = "ESP QUÁI: " .. (enabled and "BẬT" or "TẮT")
+	refresh()
+end)
+button(menu, "Tên đảo: BẬT", gray, function(b)
+	islandsOn = not islandsOn
+	b.Text = "Tên đảo: " .. (islandsOn and "BẬT" or "TẮT")
+	refresh()
+end)
+button(menu, "Ẩn đảo chưa rõ: BẬT", gray, function(b)
+	hideUnknown = not hideUnknown
+	b.Text = "Ẩn đảo chưa rõ: " .. (hideUnknown and "BẬT" or "TẮT")
+	refresh()
+end)
+button(menu, "Tầm xa: Tất cả", gray, function(b)
+	maxDist = maxDist == 1500 and 400 or (maxDist == 400 and math.huge or 1500)
+	b.Text = "Tầm xa: " .. (maxDist == math.huge and "Tất cả" or (maxDist .. "m"))
+	refresh()
+end)
+button(menu, "Chỉ quái có máu: TẮT", gray, function(b)
+	needHP = not needHP
+	b.Text = "Chỉ quái có máu: " .. (needHP and "BẬT" or "TẮT")
+	refresh()
+end)
+
+-- CHẠY NHANH
+do
+	local speeds = {32, 50, 80}
+	local index = 0
+	local hum, base
+
+	local function restore()
+		if hum then hum.WalkSpeed = base end
+		hum, base = nil, nil
+	end
+
+	local speedButton = button(menu, "Chạy nhanh: TẮT", gray, function(b)
+		index = (index + 1) % (#speeds + 1)
+		if index == 0 then restore() end
+		b.Text = "Chạy nhanh: " .. (speeds[index] or "TẮT")
+	end)
+	speedButton.LayoutOrder = -1 -- đưa lên đầu menu
+
+	task.spawn(function()
+		-- gui.Parent = nil khi đóng hoặc chạy lại script
+		while running and gui.Parent do
+			local char = LP.Character
+			local h = index > 0 and char and char:FindFirstChildOfClass("Humanoid")
+			if h then
+				if h ~= hum then
+					restore()
+					hum, base = h, h.WalkSpeed
+				end
+				h.WalkSpeed = speeds[index]
+			end
+			task.wait()
+		end
+		restore()
+	end)
+end
+
+-- FIX LAG: chỉ giảm đồ họa trên máy mình, tắt nút là trả lại như cũ
+local Lighting = game:GetService("Lighting")
+local lagOn, lagConn = false, nil
+local saved = setmetatable({}, {__mode="k"}) -- [obj] = {prop = giá trị cũ}
+
+local function set(obj, prop, value)
+	pcall(function()
+		saved[obj] = saved[obj] or {}
+		if saved[obj][prop] == nil then saved[obj][prop] = obj[prop] end
+		obj[prop] = value
+	end)
+end
+
+local function lighten(d)
+	if d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Smoke") or d:IsA("Fire")
+		or d:IsA("Sparkles") or d:IsA("PostEffect") then
+		set(d, "Enabled", false)
+	elseif d:IsA("BasePart") then
+		set(d, "CastShadow", false)
+		set(d, "Material", Enum.Material.SmoothPlastic)
+		set(d, "Reflectance", 0)
+	end
+end
+
+local function setLag(on)
+	lagOn = on
+	if lagConn then lagConn:Disconnect(); lagConn = nil end
+	if on then
+		set(Lighting, "GlobalShadows", false)
+		for _, d in ipairs(Lighting:GetDescendants()) do lighten(d) end
+		lagConn = workspace.DescendantAdded:Connect(lighten)
+		task.spawn(function()
+			for i, d in ipairs(workspace:GetDescendants()) do
+				if not lagOn then return end
+				lighten(d)
+				if i % 1000 == 0 then task.wait() end -- chia nhỏ để không đứng máy
+			end
+		end)
+	else
+		for obj, props in pairs(saved) do
+			for prop, value in pairs(props) do
+				pcall(function() obj[prop] = value end)
+			end
+		end
+		table.clear(saved)
+	end
+end
+
+button(menu, "Fix lag: TẮT", rgb(40,90,150), function(b)
+	setLag(not lagOn)
+	b.Text = "Fix lag: " .. (lagOn and "BẬT" or "TẮT")
+end)
+button(menu, "Xóa tượng đã nhớ", gray, function(b)
+	table.clear(statueSpot)
+	table.clear(noPlate)
+	saveStatues()
+	b.Text = "Đã xóa!"
+	refresh()
+	task.delay(2, function() b.Text = "Xóa tượng đã nhớ" end)
+end)
+button(menu, "Chỉ quái có giờ: BẬT", gray, function(b)
+	onlyTimer = not onlyTimer
+	b.Text = "Chỉ quái có giờ: " .. (onlyTimer and "BẬT" or "TẮT")
+	refresh()
+end)
+button(menu, "Danh sách Bugmon", rgb(40,110,90), function() openPage("mobs") end)
+button(menu, "Danh sách đảo", rgb(40,110,90), function() openPage("islands") end)
+
+for _, t in ipairs(TIERS) do
+	local tb = button(menu, t.name .. ": BẬT", t.color, function(b)
+		t.on = not t.on
+		b.Text = t.name .. (t.on and ": BẬT" or ": TẮT")
+		refresh()
+	end)
+	if t.rainbow then rainbow[tb] = "BackgroundColor3" end
+end
+
+button(menu, "Copy thông tin quái", gray, function(b)
+	local char = LP.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	local list, seen = {}, {}
+	for _, d in ipairs(workspace:GetDescendants()) do
+		local m = (d:IsA("Humanoid") or d:IsA("AnimationController")) and d:FindFirstAncestorOfClass("Model")
+		local part = m and not seen[m] and not Players:GetPlayerFromCharacter(m) and partOf(m)
+		if part then
+			seen[m] = true
+			table.insert(list, {m=m, part=part, dist=root and (part.Position - root.Position).Magnitude or 0})
+		end
+	end
+	table.sort(list, function(x, y) return x.dist < y.dist end)
+	local out = {}
+	for i = 1, math.min(#list, 25) do
+		local e = list[i]
+		local line = {string.format("== %s | %dm | lọc: %s", e.m:GetFullName(), e.dist, tostring(skipReason(e.m, e.part)))}
+		for k, v in pairs(e.m:GetAttributes()) do table.insert(line, k .. "=" .. tostring(v)) end
+		for _, d in ipairs(e.m:GetDescendants()) do
+			if d:IsA("ValueBase") then table.insert(line, d.Name .. "=" .. tostring(d.Value))
+			elseif d:IsA("ProximityPrompt") then table.insert(line, "prompt=" .. d.ActionText)
+			elseif d:IsA("TextLabel") then table.insert(line, "text=" .. d.Text) end
+			if #line > 15 then break end
+		end
+		table.insert(out, table.concat(line, "; "))
+	end
+	local text = table.concat(out, "\n")
+	print(text)
+	if setclipboard then setclipboard(text); b.Text = "Đã copy!" end
+end)
+button(menu, "Đóng script", rgb(150,40,40), function()
+	running = false
+	for _, a in ipairs(anchors) do a:Destroy() end
+	setLag(false)
+	gui:Destroy()
+end)
+
+-- ẢNH NÚT MENU (nhúng sẵn trong script)
+local IMAGE_DATA = [[
+/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBAUEBAYFBQUGBgYHCQ4JCQgICRINDQoOFRIWFhUSFBQXGiEcFxgfGRQUHScdHyIjJSUlFhwpLCgkKyEkJST/
+2wBDAQYGBgkICREJCREkGBQYJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCT/wAARCACWAJYDASIAAhEBAxEB/8QA
+HwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkK
+FhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXG
+x8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAEC
+AxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOE
+hYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDw3whBD/ZU
+CuNxmuTIw4IwoI59Ohqtqm86XaeaADsa6b6yNx/6F+lQeEp9sEoBQOAyJk8HKkn/AD7U3xNepzbx4wuyMY7hF/8AripaAXTrWN7i1WXaqiEzsSOPnfv/AMBF
+Z9jb/amGEz510iDHpksf6UXt7suJUU4AiSPA7gLj+tVbW8FsISDyhkb8SuBTQCalCkU7bM4Z3Iz6biP6VbspYFiiDhQ0S5+uST/hWXLM0oQMc7F2j6ZJ/rTA
+x9TTA0LOaO11IswDIFZcH3XFV7mWOa5keNdiEYAz04AqvuJOc0lADk+9+Bq/pmlS6lBeNChZreLzSAOwPNZ4ODXsf7Nvh9fEPiLWrBkDCXS3UZ6byQR+opMD
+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
+/9k=
+]]
+
+local function decode64(data)
+	local chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	local out, buffer, bits = {}, 0, 0
+	for ch in string.gmatch(data, "[%w%+/]") do
+		buffer = buffer * 64 + (string.find(chars, ch, 1, true) - 1)
+		bits = bits + 6
+		if bits >= 8 then
+			bits = bits - 8
+			local byte = math.floor(buffer / 2 ^ bits)
+			table.insert(out, string.char(byte))
+			buffer = buffer - byte * 2 ^ bits
+		end
+	end
+	return table.concat(out)
+end
+
+local image
+local ok, err = pcall(function()
+	writefile("BugmonMenu.jpg", decode64(IMAGE_DATA))
+	image = getcustomasset("BugmonMenu.jpg")
+end)
+if not ok then warn("BugmonESP: không gắn được ảnh", err) end
+
+local toggle = Instance.new(image and "ImageButton" or "TextButton", gui)
+toggle.Size = UDim2.fromOffset(50, 50)
+toggle.Position = UDim2.new(0, 10, 0.5, -175)
+if image then
+	toggle.Image = image
+	toggle.ScaleType = Enum.ScaleType.Crop
+else
+	toggle.Text = "Menu"
+end
+Instance.new("UICorner", toggle).CornerRadius = UDim.new(1, 0)
+toggle.MouseButton1Click:Connect(function()
+	frame.Visible = not frame.Visible
+	panel.Visible = frame.Visible and page ~= nil
+end)
+
+task.spawn(function()
+	while running do
+		local c = Color3.fromHSV((os.clock() * 0.4) % 1, 1, 1)
+		for m, e in pairs(shown) do
+			local part = e.bb.Adornee
+			if not m:IsDescendantOf(workspace) or not part or not part:IsDescendantOf(workspace) then
+				remove(m)
+			end
+		end
+		for obj, prop in pairs(rainbow) do obj[prop] = c end
+		for _, e in pairs(shown) do
+			if e.tier.rainbow then e.hl.FillColor, e.hl.OutlineColor = c, c end
+		end
+		task.wait(0.15)
+	end
+end)
+
+task.spawn(function()
+	while running do
+		local ok, err = pcall(refresh)
+		if not ok then warn("BugmonESP:", err) end
+		task.wait(lagOn and 4 or 2.5)
+	end
+end)
